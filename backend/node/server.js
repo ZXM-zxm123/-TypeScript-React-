@@ -11,8 +11,13 @@ const wss = new WebSocket.Server({ server });
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
+const MAX_HISTORY_LENGTH = 200;
+const PING_INTERVAL_MS = 30000;
+const PONG_TIMEOUT_MS = 10000;
 const rooms = new Map();
 const clients = new Map();
+
+let pingInterval = null;
 
 function getRoomInfo(roomId) {
   const room = rooms.get(roomId);
@@ -33,9 +38,88 @@ function broadcastToRoom(roomId, message, excludeClientId = null) {
   
   room.clients.forEach((client) => {
     if (client.id !== excludeClientId && client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(messageStr);
+      try {
+        client.ws.send(messageStr);
+      } catch (e) {
+        console.error(`广播消息失败 (${client.id}):`, e.message);
+      }
     }
   });
+}
+
+function addToHistory(room, message) {
+  if (!room.history) {
+    room.history = [];
+  }
+
+  if (message.type === 'canvas_cleared') {
+    room.history = [message];
+    console.log(`房间 ${room.id} 画布已清空，历史记录重置`);
+    return;
+  }
+
+  if (message.type === 'path_end') {
+    const startMsg = room.pendingPaths?.get(message.data.pathId);
+    if (startMsg) {
+      const completePath = {
+        id: startMsg.data.pathId,
+        points: startMsg.data.allPoints || [startMsg.data.point],
+        color: startMsg.data.color,
+        strokeWidth: startMsg.data.strokeWidth,
+        type: startMsg.data.type,
+        userId: startMsg.data.userId,
+        timestamp: message.data.timestamp
+      };
+      
+      room.history.push({
+        type: 'draw',
+        data: completePath
+      });
+
+      room.pendingPaths?.delete(message.data.pathId);
+    }
+  }
+
+  if (room.history.length > MAX_HISTORY_LENGTH) {
+    const oldLength = room.history.length;
+    room.history = room.history.slice(-MAX_HISTORY_LENGTH);
+    console.log(`房间 ${room.id} 历史记录已裁剪: ${oldLength} -> ${room.history.length}`);
+  }
+}
+
+function startPingSystem() {
+  if (pingInterval) {
+    clearInterval(pingInterval);
+  }
+
+  pingInterval = setInterval(() => {
+    const now = Date.now();
+    
+    clients.forEach((client, clientId) => {
+      if (client.ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      if (client.lastPongTime && now - client.lastPongTime > PONG_TIMEOUT_MS) {
+        console.log(`客户端 ${clientId} 心跳超时，关闭连接`);
+        try {
+          client.ws.terminate();
+        } catch (e) {
+          console.error(`终止连接失败:`, e.message);
+        }
+        return;
+      }
+
+      try {
+        client.ws.ping();
+        client.lastPingTime = now;
+      } catch (e) {
+        console.error(`发送 ping 失败 (${clientId}):`, e.message);
+      }
+    });
+  }, PING_INTERVAL_MS);
+
+  console.log(`心跳系统已启动，间隔 ${PING_INTERVAL_MS}ms，超时 ${PONG_TIMEOUT_MS}ms`);
 }
 
 function handleJoinRoom(client, data) {
@@ -49,6 +133,7 @@ function handleJoinRoom(client, data) {
       name: roomName || `房间 ${actualRoomId}`,
       clients: new Set(),
       history: [],
+      pendingPaths: new Map(),
       createdAt: Date.now()
     };
     rooms.set(actualRoomId, room);
@@ -59,6 +144,9 @@ function handleJoinRoom(client, data) {
   client.userName = userName || `用户 ${client.id.slice(0, 6)}`;
   room.clients.add(client);
 
+  const historyToSend = [...room.history];
+  console.log(`用户 ${client.userName} 加入房间 ${actualRoomId}，发送 ${historyToSend.length} 条历史记录`);
+
   client.ws.send(JSON.stringify({
     type: 'room_joined',
     data: {
@@ -67,7 +155,7 @@ function handleJoinRoom(client, data) {
       userId: client.id,
       userName: client.userName,
       users: Array.from(room.clients).map(c => ({ id: c.id, name: c.userName })),
-      history: room.history
+      history: historyToSend
     }
   }));
 
@@ -125,12 +213,79 @@ function handleDraw(client, data) {
     }
   };
 
-  room.history.push(drawMessage);
-  if (room.history.length > 10000) {
-    room.history = room.history.slice(-5000);
+  addToHistory(room, drawMessage);
+  broadcastToRoom(client.roomId, drawMessage, client.id);
+}
+
+function handlePathStart(client, data) {
+  if (!client.roomId) return;
+  
+  const room = rooms.get(client.roomId);
+  if (!room) return;
+
+  const pathStartMessage = {
+    type: 'path_start',
+    data: {
+      ...data,
+      userId: client.id,
+      timestamp: Date.now()
+    }
+  };
+
+  if (!room.pendingPaths) {
+    room.pendingPaths = new Map();
+  }
+  room.pendingPaths.set(data.pathId, {
+    ...pathStartMessage,
+    data: {
+      ...pathStartMessage.data,
+      allPoints: [data.point]
+    }
+  });
+
+  broadcastToRoom(client.roomId, pathStartMessage, client.id);
+}
+
+function handlePathContinue(client, data) {
+  if (!client.roomId) return;
+  
+  const room = rooms.get(client.roomId);
+  if (!room) return;
+
+  const pendingPath = room.pendingPaths?.get(data.pathId);
+  if (pendingPath && pendingPath.data.allPoints) {
+    pendingPath.data.allPoints.push(...data.points);
   }
 
-  broadcastToRoom(client.roomId, drawMessage, client.id);
+  const pathContinueMessage = {
+    type: 'path_continue',
+    data: {
+      ...data,
+      userId: client.id,
+      timestamp: Date.now()
+    }
+  };
+
+  broadcastToRoom(client.roomId, pathContinueMessage, client.id);
+}
+
+function handlePathEnd(client, data) {
+  if (!client.roomId) return;
+  
+  const room = rooms.get(client.roomId);
+  if (!room) return;
+
+  const pathEndMessage = {
+    type: 'path_end',
+    data: {
+      ...data,
+      userId: client.id,
+      timestamp: Date.now()
+    }
+  };
+
+  addToHistory(room, pathEndMessage);
+  broadcastToRoom(client.roomId, pathEndMessage, client.id);
 }
 
 function handleClearCanvas(client) {
@@ -139,22 +294,38 @@ function handleClearCanvas(client) {
   const room = rooms.get(client.roomId);
   if (!room) return;
 
-  room.history = [];
-
-  broadcastToRoom(client.roomId, {
+  const clearMessage = {
     type: 'canvas_cleared',
-    data: { userId: client.id }
-  }, client.id);
+    data: { 
+      userId: client.id,
+      timestamp: Date.now()
+    }
+  };
+
+  addToHistory(room, clearMessage);
+  broadcastToRoom(client.roomId, clearMessage, client.id);
 
   console.log(`用户 ${client.userName} 清空了房间 ${client.roomId} 的画布`);
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   const clientId = uuidv4();
-  const client = { id: clientId, ws, roomId: null, userName: null };
+  const client = { 
+    id: clientId, 
+    ws, 
+    roomId: null, 
+    userName: null,
+    lastPingTime: null,
+    lastPongTime: Date.now()
+  };
   clients.set(clientId, client);
 
-  console.log(`新客户端连接: ${clientId}`);
+  const ip = req.socket.remoteAddress || 'unknown';
+  console.log(`新客户端连接: ${clientId} (${ip})`);
+
+  ws.on('pong', () => {
+    client.lastPongTime = Date.now();
+  });
 
   ws.on('message', (message) => {
     try {
@@ -171,11 +342,23 @@ wss.on('connection', (ws) => {
         case 'draw':
           handleDraw(client, data);
           break;
+        case 'path_start':
+          handlePathStart(client, data);
+          break;
+        case 'path_continue':
+          handlePathContinue(client, data);
+          break;
+        case 'path_end':
+          handlePathEnd(client, data);
+          break;
         case 'clear_canvas':
           handleClearCanvas(client);
           break;
         case 'ping':
           ws.send(JSON.stringify({ type: 'pong', data: { timestamp: Date.now() } }));
+          break;
+        case 'pong':
+          client.lastPongTime = Date.now();
           break;
         default:
           console.log(`未知消息类型: ${type}`);
@@ -185,8 +368,8 @@ wss.on('connection', (ws) => {
     }
   });
 
-  ws.on('close', () => {
-    console.log(`客户端断开连接: ${clientId}`);
+  ws.on('close', (code, reason) => {
+    console.log(`客户端断开连接: ${clientId}, 代码: ${code}, 原因: ${reason}`);
     handleLeaveRoom(client);
     clients.delete(clientId);
   });
@@ -194,6 +377,15 @@ wss.on('connection', (ws) => {
   ws.on('error', (error) => {
     console.error(`WebSocket 错误 (${clientId}):`, error);
   });
+});
+
+wss.on('listening', () => {
+  console.log('WebSocket 服务器正在监听');
+  startPingSystem();
+});
+
+wss.on('error', (error) => {
+  console.error('WebSocket 服务器错误:', error);
 });
 
 app.get('/api/rooms', (req, res) => {
@@ -209,9 +401,50 @@ app.get('/api/rooms/:roomId', (req, res) => {
   res.json({ success: true, room });
 });
 
+app.get('/api/rooms/:roomId/history', (req, res) => {
+  const room = rooms.get(req.params.roomId);
+  if (!room) {
+    return res.status(404).json({ success: false, error: '房间不存在' });
+  }
+  res.json({ 
+    success: true, 
+    history: room.history || [],
+    count: (room.history || []).length,
+    maxLength: MAX_HISTORY_LENGTH,
+    pendingPaths: room.pendingPaths ? room.pendingPaths.size : 0
+  });
+});
+
+app.get('/api/status', (req, res) => {
+  res.json({
+    success: true,
+    uptime: process.uptime(),
+    clients: clients.size,
+    rooms: rooms.size,
+    maxHistoryLength: MAX_HISTORY_LENGTH,
+    pingInterval: PING_INTERVAL_MS,
+    pongTimeout: PONG_TIMEOUT_MS
+  });
+});
+
 const PORT = process.env.PORT || 3001;
+
+process.on('SIGINT', () => {
+  console.log('\n收到 SIGINT 信号，优雅关闭...');
+  if (pingInterval) {
+    clearInterval(pingInterval);
+  }
+  wss.close(() => {
+    console.log('WebSocket 服务器已关闭');
+    server.close(() => {
+      console.log('HTTP 服务器已关闭');
+      process.exit(0);
+    });
+  });
+});
 
 server.listen(PORT, () => {
   console.log(`绘画板服务器运行在 http://localhost:${PORT}`);
   console.log(`WebSocket 服务器运行在 ws://localhost:${PORT}`);
+  console.log(`最大历史记录长度: ${MAX_HISTORY_LENGTH} 条`);
 });

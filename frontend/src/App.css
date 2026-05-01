@@ -59,6 +59,41 @@ body {
   background: rgba(255, 255, 255, 0.2);
 }
 
+.ping-badge {
+  padding: 6px 12px;
+  border-radius: 20px;
+  font-size: 0.875rem;
+}
+
+.ping-badge.good {
+  background: rgba(76, 175, 80, 0.3);
+  color: #2e7d32;
+}
+
+.ping-badge.medium {
+  background: rgba(255, 193, 7, 0.3);
+  color: #f57c00;
+}
+
+.ping-badge.bad {
+  background: rgba(244, 67, 54, 0.3);
+  color: #c62828;
+}
+
+.reconnect-badge {
+  padding: 6px 12px;
+  border-radius: 20px;
+  font-size: 0.875rem;
+  background: rgba(255, 152, 0, 0.3);
+  color: #e65100;
+  animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
 .app-main {
   display: flex;
   flex: 1;
@@ -304,6 +339,20 @@ body {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+.realtime-info {
+  font-size: 0.75rem;
+  padding: 4px 10px;
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  color: white;
+  border-radius: 12px;
+  animation: glow 2s ease-in-out infinite;
+}
+
+@keyframes glow {
+  0%, 100% { box-shadow: 0 0 5px rgba(102, 126, 234, 0.5); }
+  50% { box-shadow: 0 0 15px rgba(102, 126, 234, 0.8); }
 }
 
 .room-panel,
