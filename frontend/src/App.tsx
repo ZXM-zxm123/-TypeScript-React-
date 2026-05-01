@@ -16,6 +16,11 @@ const DEFAULT_TOOL: DrawingTool = {
   strokeWidth: 4
 };
 
+interface HistoryMessage {
+  type: string;
+  data: unknown;
+}
+
 function generateId(): string {
   return Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
 }
@@ -34,6 +39,7 @@ export function App() {
 
   const canvasRef = useRef<DrawingCanvasRef>(null);
   const ws = useWebSocket();
+  const isReplayingHistoryRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -43,8 +49,48 @@ export function App() {
     }
   }, [history]);
 
+  const replayHistory = useCallback((historyMessages: HistoryMessage[]) => {
+    if (!canvasRef.current || historyMessages.length === 0) {
+      return;
+    }
+
+    isReplayingHistoryRef.current = true;
+    console.log(`开始重放 ${historyMessages.length} 条历史记录...`);
+
+    canvasRef.current.clear();
+
+    historyMessages.forEach((msg, index) => {
+      try {
+        if (msg.type === 'canvas_cleared') {
+          canvasRef.current?.clear();
+          console.log(`[历史 ${index + 1}] 清空画布`);
+        } else if (msg.type === 'draw') {
+          const drawData = msg.data as DrawPath;
+          canvasRef.current?.addPath(drawData);
+          console.log(`[历史 ${index + 1}] 绘制路径: ${drawData.id}, 点数: ${drawData.points?.length || 0}`);
+        }
+      } catch (error) {
+        console.error(`重放历史记录 ${index} 失败:`, error);
+      }
+    });
+
+    console.log(`历史记录重放完成`);
+    isReplayingHistoryRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    if (ws.roomHistory.length > 0 && canvasRef.current) {
+      console.log(`检测到房间历史记录: ${ws.roomHistory.length} 条`);
+      replayHistory(ws.roomHistory);
+    }
+  }, [ws.roomHistory, replayHistory]);
+
   useEffect(() => {
     const unsubDraw = ws.on('draw', (data) => {
+      if (isReplayingHistoryRef.current) {
+        return;
+      }
+      
       const drawData = data as DrawPath & { userId?: string };
       if (drawData.userId !== ws.userId && canvasRef.current) {
         canvasRef.current.addPath(drawData);
@@ -52,6 +98,9 @@ export function App() {
     });
 
     const unsubClear = ws.on('canvas_cleared', () => {
+      if (isReplayingHistoryRef.current) {
+        return;
+      }
       canvasRef.current?.clear();
     });
 
@@ -175,6 +224,7 @@ export function App() {
           {ws.roomId && (
             <span className="room-badge">
               房间: {ws.roomName || ws.roomId}
+              {ws.roomHistory.length > 0 && ` (${ws.roomHistory.length} 条历史)`}
             </span>
           )}
         </div>
@@ -246,7 +296,7 @@ export function App() {
       </div>
 
       <footer className="app-footer">
-        <p>提示: 创建或加入房间后即可与他人协作绘画。点击"保存"按钮可将画作保存到历史记录。</p>
+        <p>提示: 创建或加入房间后即可与他人协作绘画。新用户加入房间时会自动同步历史绘画内容。</p>
       </footer>
     </div>
   );

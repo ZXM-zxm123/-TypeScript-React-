@@ -3,7 +3,10 @@ import type { WebSocketMessage, User, DrawPath } from '../types';
 
 const WS_URL = 'ws://localhost:3001';
 
-type MessageHandler = (type: string, data: unknown) => void;
+interface HistoryMessage {
+  type: string;
+  data: unknown;
+}
 
 interface WebSocketState {
   isConnected: boolean;
@@ -13,6 +16,7 @@ interface WebSocketState {
   roomName: string | null;
   users: User[];
   error: string | null;
+  roomHistory: HistoryMessage[];
 }
 
 interface UseWebSocketReturn extends WebSocketState {
@@ -22,6 +26,7 @@ interface UseWebSocketReturn extends WebSocketState {
   sendDraw: (path: Omit<DrawPath, 'userId' | 'timestamp'>) => void;
   clearCanvas: () => void;
   on: (type: string, handler: (data: unknown) => void) => () => void;
+  clearRoomHistory: () => void;
 }
 
 export function useWebSocket(): UseWebSocketReturn {
@@ -37,7 +42,8 @@ export function useWebSocket(): UseWebSocketReturn {
     roomId: null,
     roomName: null,
     users: [],
-    error: null
+    error: null,
+    roomHistory: []
   });
 
   const on = useCallback((type: string, handler: (data: unknown) => void) => {
@@ -64,6 +70,10 @@ export function useWebSocket(): UseWebSocketReturn {
         }
       });
     }
+  }, []);
+
+  const clearRoomHistory = useCallback(() => {
+    setState(prev => ({ ...prev, roomHistory: [] }));
   }, []);
 
   const connect = useCallback(() => {
@@ -112,22 +122,21 @@ export function useWebSocket(): UseWebSocketReturn {
                 userId: string;
                 userName: string;
                 users: User[];
-                history: Array<{ type: string; data: unknown }>;
+                history: HistoryMessage[];
               };
+              
+              const receivedHistory = data.history || [];
+              console.log(`收到房间历史记录: ${receivedHistory.length} 条`);
+              
               setState(prev => ({
                 ...prev,
                 roomId: data.roomId,
                 roomName: data.roomName,
                 userId: data.userId,
                 userName: data.userName,
-                users: data.users
+                users: data.users,
+                roomHistory: receivedHistory
               }));
-
-              if (data.history && Array.isArray(data.history)) {
-                data.history.forEach(histMessage => {
-                  invokeHandlers(histMessage.type, histMessage.data);
-                });
-              }
               break;
             }
             case 'user_joined': {
@@ -165,6 +174,7 @@ export function useWebSocket(): UseWebSocketReturn {
   }, []);
 
   const joinRoom = useCallback((roomId?: string, roomName?: string, userName?: string) => {
+    setState(prev => ({ ...prev, roomHistory: [] }));
     send({
       type: 'join_room',
       data: { roomId, roomName, userName }
@@ -177,7 +187,8 @@ export function useWebSocket(): UseWebSocketReturn {
       ...prev,
       roomId: null,
       roomName: null,
-      users: []
+      users: [],
+      roomHistory: []
     }));
   }, [send]);
 
@@ -210,8 +221,9 @@ export function useWebSocket(): UseWebSocketReturn {
     leaveRoom,
     sendDraw,
     clearCanvas,
-    on
-  }), [state, send, joinRoom, leaveRoom, sendDraw, clearCanvas, on]);
+    on,
+    clearRoomHistory
+  }), [state, send, joinRoom, leaveRoom, sendDraw, clearCanvas, on, clearRoomHistory]);
 
   return returnValue;
 }
