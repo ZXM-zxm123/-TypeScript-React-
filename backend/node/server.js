@@ -11,6 +11,7 @@ const wss = new WebSocket.Server({ server });
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
+const MAX_HISTORY_LENGTH = 200;
 const rooms = new Map();
 const clients = new Map();
 
@@ -38,6 +39,26 @@ function broadcastToRoom(roomId, message, excludeClientId = null) {
   });
 }
 
+function addToHistory(room, message) {
+  if (!room.history) {
+    room.history = [];
+  }
+
+  if (message.type === 'canvas_cleared') {
+    room.history = [message];
+    console.log(`房间 ${room.id} 画布已清空，历史记录重置`);
+    return;
+  }
+
+  room.history.push(message);
+
+  if (room.history.length > MAX_HISTORY_LENGTH) {
+    const oldLength = room.history.length;
+    room.history = room.history.slice(-MAX_HISTORY_LENGTH);
+    console.log(`房间 ${room.id} 历史记录已裁剪: ${oldLength} -> ${room.history.length}`);
+  }
+}
+
 function handleJoinRoom(client, data) {
   const { roomId, roomName, userName } = data;
   const actualRoomId = roomId || uuidv4().slice(0, 8);
@@ -59,6 +80,9 @@ function handleJoinRoom(client, data) {
   client.userName = userName || `用户 ${client.id.slice(0, 6)}`;
   room.clients.add(client);
 
+  const historyToSend = [...room.history];
+  console.log(`用户 ${client.userName} 加入房间 ${actualRoomId}，发送 ${historyToSend.length} 条历史记录`);
+
   client.ws.send(JSON.stringify({
     type: 'room_joined',
     data: {
@@ -67,7 +91,7 @@ function handleJoinRoom(client, data) {
       userId: client.id,
       userName: client.userName,
       users: Array.from(room.clients).map(c => ({ id: c.id, name: c.userName })),
-      history: room.history
+      history: historyToSend
     }
   }));
 
@@ -125,11 +149,7 @@ function handleDraw(client, data) {
     }
   };
 
-  room.history.push(drawMessage);
-  if (room.history.length > 10000) {
-    room.history = room.history.slice(-5000);
-  }
-
+  addToHistory(room, drawMessage);
   broadcastToRoom(client.roomId, drawMessage, client.id);
 }
 
@@ -139,12 +159,16 @@ function handleClearCanvas(client) {
   const room = rooms.get(client.roomId);
   if (!room) return;
 
-  room.history = [];
-
-  broadcastToRoom(client.roomId, {
+  const clearMessage = {
     type: 'canvas_cleared',
-    data: { userId: client.id }
-  }, client.id);
+    data: { 
+      userId: client.id,
+      timestamp: Date.now()
+    }
+  };
+
+  addToHistory(room, clearMessage);
+  broadcastToRoom(client.roomId, clearMessage, client.id);
 
   console.log(`用户 ${client.userName} 清空了房间 ${client.roomId} 的画布`);
 }
@@ -209,9 +233,23 @@ app.get('/api/rooms/:roomId', (req, res) => {
   res.json({ success: true, room });
 });
 
+app.get('/api/rooms/:roomId/history', (req, res) => {
+  const room = rooms.get(req.params.roomId);
+  if (!room) {
+    return res.status(404).json({ success: false, error: '房间不存在' });
+  }
+  res.json({ 
+    success: true, 
+    history: room.history || [],
+    count: (room.history || []).length,
+    maxLength: MAX_HISTORY_LENGTH
+  });
+});
+
 const PORT = process.env.PORT || 3001;
 
 server.listen(PORT, () => {
   console.log(`绘画板服务器运行在 http://localhost:${PORT}`);
   console.log(`WebSocket 服务器运行在 ws://localhost:${PORT}`);
+  console.log(`最大历史记录长度: ${MAX_HISTORY_LENGTH} 条`);
 });
